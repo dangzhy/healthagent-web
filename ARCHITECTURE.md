@@ -97,15 +97,19 @@ class FinalReport:        # 十段结构见 REQUIREMENTS.md 第七节
 
 ## 4. 流水线与回调
 
-`pipeline.run_pipeline(inputs, ui_callback=None)`：
+`pipeline.run_pipeline(inputs, ui_callback=None, *, cache=None)`：
 1. data_parser（自述→UserStatement，体检文本→ExamData，医生文本→DoctorNote）
 2. coordinator.build_profile → 健康画像（文字）
 3. coordinator.dispatch → 按 REQUIREMENTS.md 五.6 规则决定调用哪些专项 Agent（返回名单及理由，记入日志）
-4. 各专项 Agent 顺序执行，产出 AgentSection
+4. 各专项 Agent 顺序执行或复用有效草稿，产出 AgentSection。
 5. coordinator.compose_report → FinalReport 草稿。
 6. safety_agent.review 审核草稿，storage.save_record 保存结果。规则审核不构成对输出正确性的保证。
 
-`ui_callback(agent_name:str, status:str, message:str)`，status ∈ {start, done, info}——Streamlit 用它渲染工作流步骤条；全部过程同时写 `outputs/run_log.md`（报告截图素材）。
+`ui_callback(agent_name:str, status:str, message:str)` 包含 start、done、info、reuse 和 failed。综合报告执行记录见 `outputs/run_log.md` 和 `FinalReport.stats["refresh"]`。
+
+### 4.1 资料更新后的局部重算
+
+会话通过 `update_inputs` 替换资料。数据有变化时，移除活跃报告并记录当前消息边界，避免把旧版摘要和对话作为新证据。对话入口的综合分析传入会话内存中的 `DraftCache`。每个专项的 `context()` 同时产生实际入参和比较依据。只在输入、执行类和运行模式均一致时复用审核前草稿。更新后重新生成总览、重新分发并审核所有小节。草稿不写入磁盘，重新打开历史会话后第一次分析全量计算。详见[实验协议](research/PROTOCOL.md)。
 
 ## 4.5 v2.1 增补契约：对话式交互 + 选择性调度 + 专家智能体
 
@@ -154,7 +158,7 @@ class TaskResult:
     report: FinalReport | None            # full 模式复用 run_pipeline 的产物
     thinking: list[dict]                  # [{agent, status, message}] 思考链记录
 ```
-- full → 内部调 run_pipeline（不改）；single → 只跑 data_parser + 名单内专项 + safety 审核该小节；chat → 用 session 上下文 + last_report 摘要轻量回答（mock：从已有小节中检索相关句子拼装）。ui_callback 新增 status="think"（决策理由）。
+- full 使用会话级草稿；single 调用专项与知识专家，审核小节但不写综合草稿；chat 只检索当前版本的报告与对话。若已有报告因修改资料而失效，追问会先触发综合分析。执行记录中的 think 为路由说明和专家咨询事件。
 
 ### agents/knowledge_expert_agent.py（专家智能体）
 ```python
@@ -167,7 +171,7 @@ class KnowledgeExpertAgent(BaseAgent):
 - **定位**：知识服务层，不进调度名单，由其他 Agent 调用（体现"专家↔普通智能体"互动）
 - mock：内置知识库 dict（≥8 条目：高血脂饮食原则/临界高血压管理/睡眠卫生/心率与运动强度/久坐危害/BMI与减脂/尿酸与饮食/预问诊要点），按 topic+关键词检索拼装
 - LLM：当前交互路径使用 deepseek-chat；调用失败时可降级到内置知识库。
-- **集成方式**：pipeline 在调用各专项 Agent 前，先 consult 对应领域，将 ExpertNote 以 `expert_note: str = ""` 关键字参数传入专项 run()（各专项 Agent 契约仅新增此可选参数，默认空串=行为不变）；专项输出中引用时标注"（专家智能体·来源）"；consult 过程进思考链
+- **集成方式**：仅在定向分析中，先 consult 对应领域，再将专家意见以 `expert_note` 关键字参数传入对应专项。全面报告不走此分支。
 - **预留 RAG**：`data/msd_index/` 为待接入的检索接口，当前仓库不含外部手册、索引或可用的手册检索实现。
 
 ### chat_app.py 交互规格

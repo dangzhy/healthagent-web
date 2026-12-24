@@ -12,10 +12,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from agents.base import BaseAgent
+from agents.base import SpecialistAgent
 from agents.knowledge_expert_agent import EXPERT_CITATION, weave_expert_note
 from core.llm import chat
-from core.schemas import AgentSection, DoctorNote, ExamData, SystemInputs, UserProfile, UserStatement, WearableData
+from core.schemas import AgentSection, DoctorNote, ExamData, UserProfile, UserStatement, WearableData
 
 
 SYSTEM_PROMPT = """你是 HealthAgent Web 的医疗预问诊 Agent。
@@ -35,7 +35,8 @@ SYSTEM_PROMPT = """你是 HealthAgent Web 的医疗预问诊 Agent。
 """
 
 
-class PreconsultAgent(BaseAgent):
+class PreconsultAgent(SpecialistAgent):
+    sources = ("wearable", "exam", "doctor")
     name = "医疗预问诊 Agent"
     emoji = "🩺"
 
@@ -45,7 +46,7 @@ class PreconsultAgent(BaseAgent):
         return super().run(*args, expert_note=expert_note, **kwargs)
 
     def _run(self, *args, expert_note: str = "", **kwargs) -> AgentSection:
-        context = _build_context(*args, **kwargs)
+        context = self.context(*args, **kwargs)
         red_flags = detect_red_flags(
             context["statement"],
             context["wearable"],
@@ -75,7 +76,7 @@ class PreconsultAgent(BaseAgent):
         )
 
     def mock_run(self, *args, expert_note: str = "", **kwargs) -> AgentSection:
-        context = _build_context(*args, **kwargs)
+        context = self.context(*args, **kwargs)
         profile: UserProfile = context["profile"]
         statement: UserStatement | None = context["statement"]
         wearable: WearableData | None = context["wearable"]
@@ -150,25 +151,6 @@ def detect_red_flags(
             if "血氧" in label and any(mark in str(status) for mark in ["偏低", "异常", "关注"]):
                 notes.append(f"红旗信号：{name} 为 {status}，如持续异常应及时就医。")
     return _dedupe(notes)
-
-
-def _build_context(*args, **kwargs) -> dict[str, Any]:
-    if args and isinstance(args[0], SystemInputs):
-        inputs = args[0]
-        return {
-            "profile": inputs.profile,
-            "statement": kwargs.get("statement"),
-            "wearable": inputs.wearable,
-            "exam": inputs.exam,
-            "doctor": inputs.doctor,
-        }
-    return {
-        "profile": kwargs.get("profile") or (args[0] if args else None),
-        "statement": kwargs.get("statement"),
-        "wearable": kwargs.get("wearable"),
-        "exam": kwargs.get("exam"),
-        "doctor": kwargs.get("doctor"),
-    }
 
 
 def _jsonable(value: Any) -> Any:

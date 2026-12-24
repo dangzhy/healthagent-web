@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import random
 import re
 import time
 from copy import deepcopy
 from typing import Any, Callable
 
-from core.llm import is_mock_mode
 from core.session import ChatSession
 
 TASK_OPTIONS: list[tuple[str, str | None]] = [
@@ -126,7 +124,6 @@ class ChainNarrator:
         return _wrapped
 
     def ingest(self, agent: str, status: str, message: str = "") -> None:
-        self._mock_delay(agent, status)
         msg = compact(message)
         self.raw_events.append({"agent": agent, "status": status, "message": msg})
 
@@ -204,16 +201,16 @@ class ChainNarrator:
             for name in self._specialist_order
             if f"specialist:{name}" in self._nodes
         ]
-        if "chat" in self._nodes and not specialists:
-            specialists = [self._nodes["chat"]]
         stage3 = {
-            "stage_name": "③ 专家咨询 + 专项分析",
+            "stage_name": "③ 专项任务",
             "layout": "parallel" if len(specialists) > 1 else "single",
             "nodes": specialists,
         }
-        stage4_nodes = [self._nodes["safety"]] if "safety" in self._nodes else []
-        stage4 = {"stage_name": "④ 安全审核", "layout": "single", "nodes": stage4_nodes}
-        return [stage for stage in [stage1, stage2, stage3, stage4] if stage["nodes"]]
+        stages = [s for s in [stage1, stage2, stage3] if s["nodes"]]
+        for key, label in [("safety", "④ 安全审核"), ("chat", "追问")]:
+            if key in self._nodes:
+                stages.append({"stage_name": label, "layout": "single", "nodes": [self._nodes[key]]})
+        return stages
 
     def payload(self) -> dict[str, Any]:
         self._final_elapsed = self.elapsed()
@@ -222,48 +219,29 @@ class ChainNarrator:
             "kind": "handoff_stages",
             "stages": deepcopy(stages),
             "events": list(self.raw_events),
-            "agent_count": self.agent_count(stages),
-            "parallel_count": self.parallel_count(stages),
+            "specialist_runs": self._count("start"),
+            "specialist_reuse": self._count("reuse"),
             "elapsed_sec": self._final_elapsed,
             "title": self.summary_title(stages),
             "chain": self.chain_diagram(stages),
         }
 
+    def _count(self, status: str) -> int:
+        return sum(e["status"] == status and e["agent"] in SPECIALIST_BY_AGENT_NAME for e in self.raw_events)
+
     def summary_title(self, stages: list[dict[str, Any]] | None = None) -> str:
-        stages = stages or self.stages()
         return (
-            f"🧠 本次分析：{self.agent_count(stages)} 个 Agent 协作 · "
-            f"{self.parallel_count(stages)} 个并行分支 · 耗时 {self.elapsed():g} 秒"
+            f"执行记录 · 专项调用 {self._count('start')} · 复用 {self._count('reuse')} · "
+            f"失败 {self._count('failed')} · {self.elapsed():g} 秒"
         )
 
     def chain_diagram(self, stages: list[dict[str, Any]] | None = None) -> str:
-        stages = stages or self.stages()
-        branch_icons = []
-        for stage in stages:
-            if stage["stage_name"].startswith("③"):
-                branch_icons = [node["emoji"] for node in stage["nodes"]]
-        middle = "[" + "∥".join(branch_icons) + "]" if branch_icons else "[]"
-        return f"🧩 → 🧠 → {middle} → 🛡️"
+        return " → ".join(s["stage_name"] for s in stages or self.stages())
 
     def elapsed(self) -> float:
         if self._final_elapsed:
             return self._final_elapsed
         return round(time.perf_counter() - self.started_at, 3)
-
-    def agent_count(self, stages: list[dict[str, Any]] | None = None) -> int:
-        names = set()
-        for stage in stages or self.stages():
-            for node in stage["nodes"]:
-                names.add(node["agent"])
-                if node.get("expert"):
-                    names.add("知识专家Agent")
-        return len(names)
-
-    def parallel_count(self, stages: list[dict[str, Any]] | None = None) -> int:
-        for stage in stages or self.stages():
-            if stage["stage_name"].startswith("③"):
-                return len(stage["nodes"])
-        return 0
 
     def _finish_coordinator_if_running(self) -> None:
         node = self._nodes.get("coordinator")
@@ -296,7 +274,7 @@ class ChainNarrator:
         done = status == "done" or (status == "info" and existing_done)
         summary = "已整合画像并完成分发" if done else "正在整合画像与调度下游 Agent"
         if "调用" in msg or "→" in msg:
-            summary = f"决定调度：{msg}"
+            summary = "已确定专项计划，逐项检查输入变化"
         self._upsert_node(
             key="coordinator",
             agent="总控健康分析师Agent",
@@ -341,20 +319,20 @@ class ChainNarrator:
     def _handle_specialist(self, agent: str, status: str, msg: str) -> None:
         specialist = SPECIALIST_BY_AGENT_NAME[agent]
         self._ensure_specialist_node(specialist)
-        if not self._nodes[f"specialist:{specialist}"].get("expert"):
-            self._nodes[f"specialist:{specialist}"]["expert"] = self._fallback_expert_node(specialist, "running")
-        done = status == "done"
         node = self._nodes[f"specialist:{specialist}"]
-        if done and node.get("expert") and node["expert"].get("status") != "done":
-            node["expert"]["status"] = "done"
-            node["expert"]["summary"] = "已整合知识边界并 handoff 给下游专项 Agent。"
+        if status in {"reuse", "failed"}:
+            node.update(status=status, summary=msg, detail={"输出": msg})
+            return
+        if status == "start" and msg:
+            node["cause"] = "首次计算" if msg == "cold" else f"输入变化：{msg}"
+        done = status == "done"
         node.update(
             {
                 "agent": agent,
                 "emoji": AGENT_EMOJI.get(agent, "🤖"),
                 "role": "专项",
                 "status": "done" if done else "running",
-                "summary": self._specialist_summary(specialist, msg, done),
+                "summary": node.get("cause") or self._specialist_summary(specialist, msg, done),
                 "detail": self._specialist_detail(specialist, msg, done),
             }
         )
@@ -393,22 +371,6 @@ class ChainNarrator:
                 "detail": self._specialist_detail(specialist, "", False),
                 "expert": None,
             }
-
-    def _fallback_expert_node(self, specialist: str, status: str) -> dict[str, Any]:
-        return {
-            "agent": "知识专家Agent",
-            "emoji": "📚",
-            "role": "专家",
-            "status": status,
-            "summary": "接收结构化数据，整合医学知识边界，handoff 给下游。",
-            "detail": {
-                "输入": f"结构化健康数据；专项主题：{TASK_LABEL_BY_AGENT.get(specialist, specialist)}。",
-                "分析": self._expert_process(specialist),
-                "调用": "前端 ChainNarrator 根据专项事件生成知识中转说明",
-                "传递": f"将知识边界 handoff 给{TASK_LABEL_BY_AGENT.get(specialist, specialist)}专项 Agent。",
-                "输出": f"参考知识条目《{TOPIC_LABEL.get(specialist, '健康管理原则')}》。",
-            },
-        }
 
     def _upsert_node(self, key: str, **node: Any) -> None:
         existing = self._nodes.get(key, {})
@@ -449,18 +411,18 @@ class ChainNarrator:
         return " ".join(parts)
 
     def _statement_text(self) -> str:
-        return self.current_query or (self.session.inputs.statement_raw or "")
+        return self.session.inputs.statement_raw or ""
 
     def _statement_len(self) -> int:
         return len(self._statement_text())
 
     def _statement_label(self) -> str:
-        return "本轮输入" if self.current_query else "会话自述"
+        return "会话自述"
 
     def _expert_process(self, specialist: str) -> str:
         label = TOPIC_LABEL.get(specialist, "健康管理原则")
         data_note = self._numeric_note()
-        return f"围绕《{label}》主题整合专业知识（RAG→LLM→内置库三级降级，实际来源见完成态标注）。{data_note}"
+        return f"围绕《{label}》主题咨询知识专家，来源见完成记录。{data_note}"
 
     def _specialist_process(self, specialist: str) -> str:
         data_note = self._numeric_note()
@@ -536,15 +498,6 @@ class ChainNarrator:
         if "无需" in (message or "") or "无" in (message or ""):
             return "0"
         return "若干"
-
-    def _mock_delay(self, agent: str, status: str) -> None:
-        if is_mock_mode() and self._should_delay(agent, status):
-            time.sleep(random.uniform(0.5, 1.2))
-
-    def _should_delay(self, agent: str, status: str) -> bool:
-        if status not in {"start", "think", "done"}:
-            return False
-        return agent not in {"storage"}
 
 
 def compact(message: str, limit: int = 160) -> str:

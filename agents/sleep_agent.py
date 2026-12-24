@@ -11,10 +11,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from agents.base import BaseAgent
+from agents.base import SpecialistAgent
 from agents.knowledge_expert_agent import EXPERT_CITATION, weave_expert_note
 from core.llm import chat
-from core.schemas import AgentSection, SystemInputs, UserProfile, UserStatement, WearableData
+from core.schemas import AgentSection, UserProfile, UserStatement, WearableData
 
 
 SYSTEM_PROMPT = """你是 HealthAgent Web 的睡眠恢复 Agent。
@@ -34,7 +34,8 @@ SYSTEM_PROMPT = """你是 HealthAgent Web 的睡眠恢复 Agent。
 """
 
 
-class SleepAgent(BaseAgent):
+class SleepAgent(SpecialistAgent):
+    sources = ("wearable",)
     name = "睡眠恢复 Agent"
     emoji = "🌙"
 
@@ -42,7 +43,7 @@ class SleepAgent(BaseAgent):
         return super().run(*args, expert_note=expert_note, **kwargs)
 
     def _run(self, *args, expert_note: str = "", **kwargs) -> AgentSection:
-        context = _build_context(*args, **kwargs)
+        context = self.context(*args, **kwargs)
         user_content = "请基于以下结构化健康资料生成睡眠与恢复建议：\n" + json.dumps(
             _jsonable(context), ensure_ascii=False, indent=2
         )
@@ -63,7 +64,7 @@ class SleepAgent(BaseAgent):
         )
 
     def mock_run(self, *args, expert_note: str = "", **kwargs) -> AgentSection:
-        context = _build_context(*args, **kwargs)
+        context = self.context(*args, **kwargs)
         profile: UserProfile = context["profile"]
         statement: UserStatement | None = context["statement"]
         wearable: WearableData | None = context["wearable"]
@@ -121,17 +122,6 @@ class SleepAgent(BaseAgent):
             content_md=content_md,
             risk_notes=risk_notes,
         )
-
-
-def _build_context(*args, **kwargs) -> dict[str, Any]:
-    if args and isinstance(args[0], SystemInputs):
-        inputs = args[0]
-        return {"profile": inputs.profile, "statement": kwargs.get("statement"), "wearable": inputs.wearable}
-    return {
-        "profile": kwargs.get("profile") or (args[0] if args else None),
-        "statement": kwargs.get("statement"),
-        "wearable": kwargs.get("wearable"),
-    }
 
 
 def _jsonable(value: Any) -> Any:

@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 
 from core.llm import MockModeActive
+from core.schemas import SystemInputs
 
 
 class BaseAgent:
@@ -40,3 +41,24 @@ class BaseAgent:
     @property
     def label(self) -> str:
         return f"{self.emoji} {self.name}"
+
+
+class SpecialistAgent(BaseAgent):
+    """The same projection feeds the model, offline rules and draft reuse."""
+
+    sources: tuple[str, ...] = ()
+
+    @classmethod
+    def context(cls, *args, **kwargs) -> dict:
+        inputs = args[0] if args and isinstance(args[0], SystemInputs) else None
+        if inputs is not None:
+            return {
+                "profile": inputs.profile,
+                "statement": kwargs.get("statement"),
+                **{key: getattr(inputs, key) for key in cls.sources},
+            }
+        return {
+            "profile": kwargs.get("profile") or (args[0] if args else None),
+            "statement": kwargs.get("statement"),
+            **{key: kwargs.get(key) for key in cls.sources},
+        }

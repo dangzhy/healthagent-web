@@ -25,6 +25,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from core.refresh import DraftCache
 from core.schemas import (
     AgentSection,
     DoctorNote,
@@ -57,6 +58,9 @@ class ChatSession:
     messages: list[dict] = field(default_factory=list)
     inputs: SystemInputs = field(default_factory=lambda: SystemInputs(profile=_empty_profile()))
     last_report: FinalReport | None = None
+    drafts: DraftCache = field(default_factory=DraftCache, repr=False)
+    history_start: int = 0
+    refresh_pending: bool = False
 
     # ------------------------------------------------------------ 消息
     def add_message(self, role: str, content: str, meta: dict | None = None) -> dict:
@@ -81,18 +85,16 @@ class ChatSession:
         统计口径：``None`` 表示"本次未提供"，不清空旧值；``statement_raw`` 用
         哨兵区分"未提供"与"显式设为空串"。
         """
-        if profile is not None:
-            self.inputs.profile = profile
+        changes = dict(profile=profile, wearable=wearable, exam=exam, doctor=doctor, video=video)
         if statement_raw is not _SENTINEL:
-            self.inputs.statement_raw = str(statement_raw)
-        if wearable is not None:
-            self.inputs.wearable = wearable
-        if exam is not None:
-            self.inputs.exam = exam
-        if doctor is not None:
-            self.inputs.doctor = doctor
-        if video is not None:
-            self.inputs.video = video
+            changes["statement_raw"] = str(statement_raw)
+        updated = dataclasses.replace(self.inputs, **{k: v for k, v in changes.items() if v is not None})
+        if updated != self.inputs:
+            # Keep the transcript visible but never feed a previous revision to chat.
+            self.history_start = len(self.messages)
+            self.refresh_pending = self.refresh_pending or self.last_report is not None
+            self.last_report = None
+            self.inputs = updated
 
     def summary(self) -> dict:
         """侧边栏列表用的轻量摘要。"""
@@ -159,16 +161,23 @@ def _session_to_dict(s: ChatSession) -> dict:
         "messages": s.messages,
         "inputs": dataclasses.asdict(s.inputs),
         "last_report": dataclasses.asdict(s.last_report) if s.last_report else None,
+        "history_start": s.history_start,
+        "refresh_pending": s.refresh_pending,
     }
 
 
 def _session_from_dict(d: dict) -> ChatSession:
+    # Pre-versioning sessions cannot establish whether the last report was current.
+    legacy = "history_start" not in d
+    messages = list(d.get("messages", []))
     return ChatSession(
         session_id=d.get("session_id", uuid.uuid4().hex[:12]),
         created_at=d.get("created_at", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-        messages=list(d.get("messages", [])),
+        messages=messages,
         inputs=_inputs_from_dict(d.get("inputs")),
-        last_report=_report_from_dict(d.get("last_report")),
+        last_report=None if legacy else _report_from_dict(d.get("last_report")),
+        history_start=d.get("history_start", len(messages)),
+        refresh_pending=d.get("refresh_pending", legacy and bool(d.get("last_report"))),
     )
 
 

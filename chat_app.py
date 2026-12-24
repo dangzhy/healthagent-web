@@ -1,9 +1,6 @@
 from __future__ import annotations
 
 import json
-import random
-import re
-import time
 from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
@@ -117,6 +114,8 @@ def _ensure_welcome(session: ChatSession) -> None:
 def _render_sidebar(session: ChatSession) -> None:
     with st.sidebar:
         st.title("HealthAgent")
+        if session.refresh_pending:
+            st.info("资料已更新，旧报告已归档。")
         mode = "Mock 模式" if is_mock_mode() else "LLM 模式"
         st.badge(mode, color="orange" if is_mock_mode() else "green")
         if is_mock_mode():
@@ -257,7 +256,7 @@ def _render_data_popover(session: ChatSession) -> None:
 
 def _render_handoff_graph_live(stages: list[dict[str, Any]]) -> None:
     """st.status 内的安全渲染：只用 markdown/caption，无 popover/expander/嵌套列。"""
-    status_icon = {"pending": "⏳", "running": "🔄", "done": "✅"}
+    status_icon = {"pending": "⏳", "running": "🔄", "done": "✅", "reuse": "↺", "failed": "!"}
     for idx, stage in enumerate(stages):
         st.markdown(f"**{stage.get('stage_name', '阶段')}**")
         for node in stage.get("nodes") or []:
@@ -293,12 +292,12 @@ def _render_node_card(node: dict[str, Any], key_seed: str) -> None:
     role = node.get("role", "专项")
     color = ROLE_COLOR.get(role, "gray")
     status = node.get("status", "pending")
-    status_text = {"pending": "⏳等待中", "running": "⏳分析中…", "done": "✅完成"}.get(status, status)
+    status_text = {"pending": "⏳等待中", "running": "⏳分析中…", "done": "✅完成", "reuse": "已复用", "failed": "失败"}.get(status, status)
     with st.container(border=True):
         st.markdown(f'{node.get("emoji", "🤖")} **{node.get("agent", "Agent")}**')
         st.badge(role, color=color)
         st.caption(status_text)
-        st.markdown(f'<div class="node-summary">{node.get("summary", "")}</div>', unsafe_allow_html=True)
+        st.write(node.get("summary", ""))
 
         expert = node.get("expert")
         if expert:
@@ -320,7 +319,8 @@ def _render_expert_strip(expert: dict[str, Any], key_seed: str) -> None:
 
 def _render_node_detail(detail: dict[str, str]) -> None:
     for key in ["输入", "分析", "调用", "传递", "输出"]:
-        st.markdown(f"**{key}**：{detail.get(key, '暂无')}")
+        if key in detail:
+            st.markdown(f"**{key}**：{detail[key]}")
 
 
 def _chain_diagram(stages: list[dict[str, Any]]) -> str:
@@ -547,10 +547,7 @@ def _handle_query(session: ChatSession, query: str, selected_tasks: list[str] | 
         save_session(session)
 
         with st.chat_message("assistant"):
-            if is_mock_mode():
-                st.write_stream(_stream_markdown(answer_md))
-            else:
-                st.markdown(answer_md)
+            st.markdown(answer_md)
             if result.report:
                 _render_download_button(answer_md, meta, f"latest_{session.session_id}_{len(session.messages)}")
         _clear_task_pills()
@@ -581,29 +578,6 @@ def _render_download_button(markdown: str, meta: dict[str, Any], key: str) -> No
         use_container_width=True,
     )
 
-
-def _stream_markdown(markdown: str):
-    chunks = _split_stream_chunks(markdown)
-    for chunk in chunks:
-        time.sleep(random.uniform(0.1, 0.3))
-        yield chunk
-
-
-def _split_stream_chunks(markdown: str) -> list[str]:
-    text = markdown or ""
-    if len(text) <= 120:
-        return [text]
-    pieces = re.split(r"(?<=[。！？.!?])(\s+)", text)
-    chunks: list[str] = []
-    buf = ""
-    for piece in pieces:
-        buf += piece
-        if len(buf) >= 45 or piece.endswith(("\n", "\n\n")):
-            chunks.append(buf)
-            buf = ""
-    if buf:
-        chunks.append(buf)
-    return chunks or [text]
 
 
 def _parse_exam_upload(uploaded) -> ExamData:

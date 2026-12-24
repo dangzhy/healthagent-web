@@ -6,12 +6,12 @@
 1. data_parser：自述 → UserStatement。
 2. coordinator.build_profile → 健康画像（文字）。
 3. coordinator.dispatch → 决定调用哪些专项 Agent（名单 + 理由，记入日志）。
-4. 各专项 Agent 顺序执行，产出 AgentSection。
+4. 对当前计划的各专项依次比较输入，重新执行或复用草稿。
 5. coordinator.compose_report 生成草稿 → safety_agent.review 审核全部内容
    （红旗信号检测 + 违禁表述清除）。
 6. storage.save_record（utils 由他人开发，缺失时降级跳过）。
 
-``ui_callback(agent_name, status, message)``，status ∈ {start, done, info}；
+``ui_callback(agent_name, status, message)``，status ∈ {start, done, info, reuse, failed}；
 全过程同时写 ``outputs/run_log.md``（报告截图素材）。
 """
 from __future__ import annotations
@@ -19,11 +19,13 @@ from __future__ import annotations
 import logging
 import os
 import time
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING
 
 from core import llm
+from core.refresh import Draft, DraftCache
 from core.schemas import AgentSection, FinalReport, SystemInputs, UserStatement
 
 from agents.coordinator_agent import DISCLAIMER, CoordinatorAgent
@@ -73,7 +75,7 @@ _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # healthage
 _RUN_LOG = os.path.join(_HERE, "outputs", "run_log.md")
 
 
-def run_pipeline(inputs: SystemInputs, ui_callback=None) -> FinalReport:
+def run_pipeline(inputs: SystemInputs, ui_callback=None, *, cache: DraftCache | None = None) -> FinalReport:
     start = time.time()
     llm.reset_call_count()
     _reset_log()
@@ -106,32 +108,49 @@ def run_pipeline(inputs: SystemInputs, ui_callback=None) -> FinalReport:
     emit(coordinator.name, "info", "决定专项 Agent 名单")
     plan = coordinator.dispatch(inputs, statement)
     for item in plan:
-        emit(coordinator.name, "info", f"→ 调用 {item['agent']}：{item['reason']}")
+        emit(coordinator.name, "info", f"→ 纳入计划 {item['agent']}：{item['reason']}")
 
-    # 4) 专项 Agent 顺序执行
-    #    集成契约：专项 Agent 统一入口 run(inputs: SystemInputs, statement=UserStatement)，
-    #    自行从 inputs 里取所需模态（wearable/exam/doctor/video）。
+    # 4) Re-plan every time. Reuse only raw drafts for the active specialists.
     sections = []
+    next_entries: dict[str, Draft] = {}
+    trace = []
+    mock = llm.is_mock_mode()
     for item in plan:
-        agent_cls = SPECIALIST_REGISTRY.get(item["agent"])
+        key = item["agent"]
+        agent_cls = SPECIALIST_REGISTRY.get(key)
         if agent_cls is None:
             logging.warning("未知专项 Agent：%s，跳过", item["agent"])
             continue
         agent = agent_cls()
-        emit(agent.name, "start", "")
+        context = agent.context(inputs, statement=statement) if hasattr(agent, "context") else None
+        section, changed = None, ["cold"]
+        if cache is not None and context is not None:
+            section, changed = cache.lookup(key, context, mock, agent_cls)
+        event = {"agent": key, "action": "reuse" if section else "run", "changed": changed}
+        trace.append(event)
+        if section is not None:
+            next_entries[key] = cache.entries[key]
+            sections.append(section)
+            emit(agent.name, "reuse", "输入未变，复用上次综合报告的专项草稿，重新审核")
+            continue
+        emit(agent.name, "start", "、".join(changed))
         try:
-            section = agent.run(inputs, statement=statement)
+            section = agent.run(**context) if context is not None else agent.run(inputs, statement=statement)
         except Exception:  # noqa: BLE001 - 单个 Agent 失败不得拖垮全流程
             logging.warning("专项 Agent %s 执行失败，跳过", agent.name, exc_info=True)
-            emit(agent.name, "info", "执行失败，已跳过")
+            event["action"] = "failed"
+            emit(agent.name, "failed", "执行失败，未使用旧草稿")
             continue
+        if cache is not None and context is not None:
+            next_entries[key] = Draft(deepcopy(context), deepcopy(section), mock, agent_cls)
         sections.append(section)
         emit(agent.name, "done", section.title)
 
     # 5) 组装草稿 + 安全审核
     safety = SafetyAgent()
     stats = {
-        "agents_run": len(sections) + 3,  # data_parser + coordinator + safety
+        "agents_run": sum(t["action"] != "reuse" for t in trace) + 3,
+        "refresh": trace,
         "llm_calls": llm.CALL_COUNT,
         "elapsed_sec": 0.0,  # 收尾填充
         "mock_mode": llm.is_mock_mode(),
@@ -140,6 +159,8 @@ def run_pipeline(inputs: SystemInputs, ui_callback=None) -> FinalReport:
 
     emit(safety.name, "start", "红旗信号检测 + 违禁表述审核")
     safe_report, changes = safety.review(draft)
+    if cache is not None:
+        cache.entries = next_entries
     emit(safety.name, "done", f"修改 {len(changes)} 处" if changes else "无需修改")
 
     # 6) 收尾统计与保存
@@ -179,7 +200,7 @@ def _write_log(line: str) -> None:
 
 
 # ===========================================================================
-# v2.1 对话式交互：run_task（不改动上面的 run_pipeline）
+# 对话式交互：run_task
 # ===========================================================================
 @dataclass
 class TaskResult:
@@ -207,9 +228,9 @@ def run_task(
 ) -> TaskResult:
     """按路由决策执行一次任务，返回对话气泡正文 + 思考链。
 
-    - full   → 复用 run_pipeline（不改），产出完整 FinalReport；
+    - full   → 带会话级草稿的 run_pipeline，产出完整 FinalReport；
     - single → data_parser + 名单内专项（先咨询专家智能体）+ safety 只审该小节；
-    - chat   → 基于 session.last_report 与对话历史轻量回答。
+    - chat   → 必要时刷新报告，仅用当前版本的历史回答。
 
     ``ui_callback(agent, status, message)`` 新增 ``status="think"``（决策理由、
     专家咨询等元认知事件）。
@@ -236,14 +257,18 @@ def run_task(
         return TaskResult(mode="single", content_md=content_md, report=None, thinking=thinking)
 
     # chat
+    if session.refresh_pending:
+        emit("总控健康分析师Agent", "info", "资料已修改，先更新报告再回答追问")
+        _task_full(session, emit)
     content_md = _task_chat(session, query, emit)
     return TaskResult(mode="chat", content_md=content_md, report=None, thinking=thinking)
 
 
 # --- full ------------------------------------------------------------------
 def _task_full(session: "ChatSession", emit) -> tuple[str, FinalReport]:
-    report = run_pipeline(session.inputs, emit)  # run_pipeline 的事件经 emit 并入思考链
+    report = run_pipeline(session.inputs, emit, cache=session.drafts)
     session.last_report = report
+    session.refresh_pending = False
     n = len(report.sections)
     content_md = (
         report.overview.rstrip()
@@ -297,6 +322,8 @@ def _task_single(session: "ChatSession", query: str, decision: "RouteDecision", 
     # 关键：single 结果并入 last_report，否则后续追问会被路由误判为"无历史报告"
     # 而重复触发专项任务（bug：问"还能喝奶茶吗"又生成一份饮食报告）。
     _merge_into_last_report(session, statement, safe_sections)
+    if safe_sections:
+        session.refresh_pending = False
     return body
 
 
@@ -389,7 +416,7 @@ def _review_sections(
 
 # --- chat ------------------------------------------------------------------
 def _task_chat(session: "ChatSession", query: str, emit) -> str:
-    emit("对话", "think", "基于已生成报告与对话历史轻量作答，不重复触发流水线。")
+    emit("对话", "start", "仅检索当前资料版本的报告和对话。")
     try:
         return _chat_answer_llm(session, query)
     except llm.MockModeActive:
@@ -397,6 +424,8 @@ def _task_chat(session: "ChatSession", query: str, emit) -> str:
     except Exception:  # noqa: BLE001 - 对话异常降级 mock 检索
         logging.warning("chat LLM 回答失败，降级检索拼装", exc_info=True)
         return _chat_answer_mock(session, query)
+    finally:
+        emit("对话", "done", "本轮追问完成")
 
 
 def _chat_answer_llm(session: "ChatSession", query: str) -> str:
@@ -407,7 +436,7 @@ def _chat_answer_llm(session: "ChatSession", query: str) -> str:
             f"- {s.title}：{s.content_md[:80]}…" for s in report.sections
         )
     history = "\n".join(
-        f"{m['role']}: {m['content'][:60]}" for m in session.messages[-6:]
+        f"{m['role']}: {m['content'][:60]}" for m in session.messages[session.history_start:][-6:]
     )
     messages = [
         {

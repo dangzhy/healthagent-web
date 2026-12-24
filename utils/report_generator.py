@@ -93,6 +93,13 @@ def render_markdown(report: FinalReport) -> str:
             ]
         )
 
+    if report.stats.get("refresh"):
+        parts.extend(["", "### 专项执行记录", "", "| 专项 | 决策 | 输入变化 |", "| --- | --- | --- |"])
+        for item in report.stats["refresh"]:
+            label = {"run": "执行", "reuse": "复用草稿", "failed": "执行失败"}[item["action"]]
+            reason = "首次计算" if item["changed"] == ["cold"] else "、".join(item["changed"])
+            parts.append(f"| {item['agent']} | {label} | {reason or '无'} |")
+
     return "\n".join(parts).strip() + "\n"
 
 

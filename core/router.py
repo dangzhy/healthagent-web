@@ -99,7 +99,7 @@ def _route_prefix(task: str) -> RouteDecision:
 
 # --- LLM 路由 ---------------------------------------------------------------
 def _route_llm(q: str, session: "ChatSession") -> RouteDecision:
-    has_report = session is not None and session.last_report is not None
+    has_report = session is not None and (session.last_report is not None or session.refresh_pending)
     messages = [
         {
             "role": "system",
@@ -126,7 +126,7 @@ def _route_llm(q: str, session: "ChatSession") -> RouteDecision:
 
 # --- 规则路由（mock） -------------------------------------------------------
 def _route_rule(q: str, session: "ChatSession") -> RouteDecision:
-    has_report = session is not None and session.last_report is not None
+    has_report = session is not None and (session.last_report is not None or session.refresh_pending)
 
     # a) 强全面词 → full
     hit_full = [k for k in _FULL_KEYWORDS if k in q]
@@ -145,8 +145,7 @@ def _route_rule(q: str, session: "ChatSession") -> RouteDecision:
         topic = "、".join(_CN_NAME[a] for a, _ in matched) if matched else "已有报告"
         return RouteDecision(
             mode="chat", agents=[],
-            reason=f"已存在一份完整报告，且本轮为追问式短问（命中『{'、'.join(hit_follow)}』，长度 {len(q)} 字）。"
-                   f"走轻量对话，从{('「' + topic + '」相关小节') if matched else '已生成报告'}检索作答，不重复跑流水线。",
+            reason=f"识别到追问（命中『{'、'.join(hit_follow)}』），按资料版本检查「{topic}」上下文。",
         )
 
     # c) 命中专项关键词 → single
