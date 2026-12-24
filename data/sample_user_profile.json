@@ -1,0 +1,14 @@
+{
+  "nickname": "小林",
+  "age": 21,
+  "gender": "男",
+  "height_cm": 175,
+  "weight_kg": 80,
+  "goals": ["减脂", "改善睡眠", "提升体能"],
+  "exercise_level": "几乎不运动",
+  "diet_preference": ["奶茶", "外卖较多"],
+  "allergies": [],
+  "medical_history": "",
+  "medication": "",
+  "statement_raw": "最近一周经常熬夜，白天上课容易困，偶尔胸闷但不严重。平时运动少，喜欢喝奶茶和外卖，想减脂但怕运动太累。"
+}

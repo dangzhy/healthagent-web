@@ -1,0 +1,19 @@
+{
+  "bmi": 26.1,
+  "blood_pressure": "132/86",
+  "fasting_glucose": 5.6,
+  "total_cholesterol": 5.4,
+  "triglycerides": 1.9,
+  "ldl": 3.5,
+  "hdl": 1.1,
+  "uric_acid": 430,
+  "liver": "正常",
+  "kidney": "正常",
+  "flags": {
+    "BMI": "偏高",
+    "血压": "建议关注",
+    "甘油三酯": "偏高",
+    "低密度脂蛋白胆固醇": "偏高",
+    "尿酸": "偏高"
+  }
+}

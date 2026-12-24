@@ -1,0 +1,17 @@
+# HealthAgent Web: both UI modes use Streamlit and pandas.
+
+# --- Web / 编排 ---
+streamlit>=1.50,<2
+
+# --- 数据处理 ---
+pandas>=2.0,<3
+
+# --- LLM 模式（配置 DEEPSEEK_API_KEY 时启用；mock 模式无需安装）---
+openai>=1.0            # DeepSeek 使用 OpenAI 兼容协议
+
+# --- 文件解析 ---
+pdfplumber>=0.10       # 体检报告 PDF 文本提取
+
+# --- 可选依赖 ---
+# mediapipe>=0.10      # 动作视频姿态分析
+# opencv-python>=4.8   # 视频解码
